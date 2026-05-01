@@ -86,6 +86,18 @@ function renderWorkspaceList() {
   }
   list.querySelectorAll('.btn-switch').forEach(btn => {
     btn.addEventListener('click', async () => {
+      // Request host permissions for this workspace's URLs before switching
+      const ws = state.workspaces.find(w => w.id === btn.dataset.id);
+      if (ws && ws.urls && ws.urls.length) {
+        const origins = ws.urls.map(u => {
+          try { const x = new URL(u); return x.origin + '/*'; } catch(e) { return null; }
+        }).filter(Boolean);
+        if (origins.length) {
+          let granted = false;
+          try { granted = await chrome.permissions.request({ origins }); } catch(e) {}
+          if (!granted) { setStatus('Permission needed for workspace sites.'); return; }
+        }
+      }
       setStatus('Switching...');
       await chrome.runtime.sendMessage({ type: 'SWITCH_WORKSPACE', workspaceId: btn.dataset.id });
       state.activeWorkspace = btn.dataset.id;
@@ -96,6 +108,17 @@ function renderWorkspaceList() {
   list.querySelectorAll('.btn-cycle.start-cycle').forEach(btn => {
     btn.addEventListener('click', async () => {
       const ws = state.workspaces.find(w => w.id === btn.dataset.id);
+      // Ensure host permissions are granted for this workspace
+      if (ws && ws.urls && ws.urls.length) {
+        const origins = ws.urls.map(u => {
+          try { const x = new URL(u); return x.origin + '/*'; } catch(e) { return null; }
+        }).filter(Boolean);
+        if (origins.length) {
+          let granted = false;
+          try { granted = await chrome.permissions.request({ origins }); } catch(e) {}
+          if (!granted) { setStatus('Permission needed for workspace sites.'); return; }
+        }
+      }
       const secs = (ws && ws.autoCycle) ? (ws.autoCycle.intervalSeconds || 45) : 45;
       const res = await chrome.runtime.sendMessage({ type: 'START_CYCLE', intervalSeconds: secs });
       if (res && res.ok) { state.cycleState = { workspaceId: btn.dataset.id }; renderWorkspaceList(); setStatus('Cycling every ' + secs + 's'); }

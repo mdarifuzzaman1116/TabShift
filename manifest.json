@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "TabShift",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Named tab workspaces with auto-cycling, auto-scroll, and scheduling. Switch between Work, Research, and Personal tabs in one click.",
   "permissions": [
     "tabs",
@@ -10,24 +10,8 @@
     "storage",
     "notifications",
     "contextMenus",
-    "scripting"
-  ],
-  "host_permissions": [
-    "http://*/*",
-    "https://*/*"
-  ],
-  "content_scripts": [
-    {
-      "matches": [
-        "http://*/*",
-        "https://*/*"
-      ],
-      "js": [
-        "content/content.js"
-      ],
-      "run_at": "document_idle",
-      "all_frames": false
-    }
+    "scripting",
+    "activeTab"
   ],
   "background": {
     "service_worker": "background/service_worker.js"
@@ -54,5 +38,8 @@
       "description": "Cycle to the next workspace"
     }
   },
-  "minimum_chrome_version": "116"
+  "minimum_chrome_version": "116",
+  "optional_host_permissions": [
+    "<all_urls>"
+  ]
 }
