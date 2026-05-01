@@ -1,0 +1,10 @@
+*.zip
+*.crx
+.DS_Store
+__pycache__/
+node_modules/
+.env
+*.sqlite
+*.db
+test_results/
+privacy_policy.html
