@@ -3,7 +3,18 @@
 
 const ALARM_PREFIX = 'tabshift_workspace_';
 const CYCLE_ALARM  = 'tabshift_cycle';
+const CHILD_CLOSE_ALARM = 'tabshift_child_close_';
 // Stop alarms are named: ALARM_PREFIX + wsId + '_stop'
+
+// Link Explorer: tracks per-parent-tab state for link exploration.
+// Stored inside cycleState.linkExplorer = {
+//   [parentTabId]: {
+//     links: [{href, text}],    // all discovered links
+//     nextIndex: 0,             // next link to open
+//     childTabId: null,         // currently open child tab id
+//     exhausted: false          // true when all links have been visited once
+//   }
+// }
 
 // Returns true when right now falls inside this workspace's scheduled window.
 // If the workspace has no schedule or no endHour, always returns true.
@@ -141,8 +152,20 @@ function scheduleCurrentStopAlarm(ws) {
   });
 }
 
+const MAX_TOTAL_TABS = 20;
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === CYCLE_ALARM) { await cycleNextTab(); return; }
+
+  // Child tab close alarm: tabshift_child_close_<tabId>
+  if (alarm.name.startsWith(CHILD_CLOSE_ALARM)) {
+    const childTabId = parseInt(alarm.name.replace(CHILD_CLOSE_ALARM, ''), 10);
+    if (!isNaN(childTabId)) {
+      await closeChildTab(childTabId);
+    }
+    return;
+  }
+
   if (!alarm.name.startsWith(ALARM_PREFIX)) return;
 
   // STOP alarm
@@ -277,7 +300,8 @@ async function startCyclingWithTabs(workspaceId, tabIds, intervalSeconds, scroll
   const spd  = typeof scrollSpeed === 'number' ? scrollSpeed : 0;
   await chrome.storage.local.set({
     cycleState: { workspaceId: workspaceId, tabIds: tabIds, currentIndex: 0,
-      intervalSeconds: secs, scrollSpeed: spd, scrollPositions: {} }
+      intervalSeconds: secs, scrollSpeed: spd, scrollPositions: {},
+      originalTabIds: tabIds.slice(), linkExplorer: {} }
   });
   if (spd > 0) await sendScrollMsg(tabIds[0], { type:'START_SCROLL', scrollY:0, speed:spd });
   chrome.alarms.create(CYCLE_ALARM, { delayInMinutes: secs / 60 });
@@ -286,13 +310,179 @@ async function startCyclingWithTabs(workspaceId, tabIds, intervalSeconds, scroll
 
 async function stopCycling() {
   const { cycleState } = await chrome.storage.local.get('cycleState');
-  if (cycleState && cycleState.scrollSpeed > 0 && cycleState.tabIds && cycleState.tabIds.length) {
-    const curTabId = cycleState.tabIds[cycleState.currentIndex || 0];
-    await sendScrollMsg(curTabId, { type:'STOP_SCROLL' });
+  if (cycleState) {
+    // Stop scrolling on current tab
+    if (cycleState.scrollSpeed > 0 && cycleState.tabIds && cycleState.tabIds.length) {
+      const curTabId = cycleState.tabIds[cycleState.currentIndex || 0];
+      await sendScrollMsg(curTabId, { type:'STOP_SCROLL' });
+    }
+    // Close any open child tabs from Link Explorer and clear their close alarms
+    if (cycleState.linkExplorer) {
+      for (var parentId in cycleState.linkExplorer) {
+        var entry = cycleState.linkExplorer[parentId];
+        if (entry && entry.childTabId) {
+          try { await chrome.alarms.clear(CHILD_CLOSE_ALARM + entry.childTabId); } catch (e) {}
+          try { await chrome.tabs.remove(entry.childTabId); } catch (e) { /* already closed */ }
+        }
+      }
+    }
   }
   await chrome.alarms.clear(CYCLE_ALARM);
   await chrome.storage.local.remove('cycleState');
   chrome.runtime.sendMessage({ type:'CYCLE_STATE_CHANGED', active:false }).catch(function(){});
+}
+
+// Close a child tab opened by Link Explorer and remove it from cycle state.
+async function closeChildTab(childTabId) {
+  const { cycleState } = await chrome.storage.local.get('cycleState');
+  if (!cycleState) return;
+
+  // Stop scroll on the child before closing
+  try { await sendScrollMsg(childTabId, { type: 'STOP_SCROLL' }); } catch (e) {}
+
+  // Close the tab
+  try { await chrome.tabs.remove(childTabId); } catch (e) { /* already closed */ }
+  console.log('[TabShift] Child tab closed by timer:', childTabId);
+
+  // Remove from tabIds
+  if (cycleState.tabIds) {
+    var oldLen = cycleState.tabIds.length;
+    cycleState.tabIds = cycleState.tabIds.filter(function(id) { return id !== childTabId; });
+    // Adjust currentIndex if the removed tab was before or at it
+    if (cycleState.tabIds.length < oldLen && cycleState.currentIndex >= cycleState.tabIds.length) {
+      cycleState.currentIndex = 0;
+    }
+  }
+
+  // Clear childTabId from the parent's linkExplorer entry
+  if (cycleState.linkExplorer) {
+    for (var parentId in cycleState.linkExplorer) {
+      var entry = cycleState.linkExplorer[parentId];
+      if (entry && entry.childTabId === childTabId) {
+        entry.childTabId = null;
+      }
+    }
+  }
+
+  // Remove scroll position entry
+  if (cycleState.scrollPositions) delete cycleState.scrollPositions[childTabId];
+
+  await chrome.storage.local.set({ cycleState: cycleState });
+}
+
+// ---------------------------------------------------------------------------
+// Link Explorer: extract links from a tab via content script
+// ---------------------------------------------------------------------------
+async function getLinksFromTab(tabId) {
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(function() { return null; });
+    if (!tab || !tab.url || !tab.url.startsWith('http')) return [];
+    // Ensure content script is injected (PING will inject if missing)
+    await sendScrollMsg(tabId, { type: 'PING' });
+    // Now request links via a promise-based listener
+    return await new Promise(function(resolve) {
+      var timeout = setTimeout(function() {
+        chrome.runtime.onMessage.removeListener(handler);
+        resolve([]);
+      }, 3000);
+      function handler(msg) {
+        if (msg && msg.type === 'LINKS_RESULT') {
+          clearTimeout(timeout);
+          chrome.runtime.onMessage.removeListener(handler);
+          resolve(msg.links || []);
+        }
+      }
+      chrome.runtime.onMessage.addListener(handler);
+      chrome.tabs.sendMessage(tabId, { type: 'GET_LINKS' }).catch(function() {
+        clearTimeout(timeout);
+        chrome.runtime.onMessage.removeListener(handler);
+        resolve([]);
+      });
+    });
+  } catch (e) {
+    console.warn('[TabShift] getLinksFromTab error:', e.message);
+    return [];
+  }
+}
+
+// Open the next link for a parent tab's link explorer state.
+// readTimeSec controls how long the child tab stays open before auto-closing.
+// Returns the updated linkExplorer entry, or null if no links.
+async function openNextExplorerLink(parentTabId, explorerEntry, cycleState, readTimeSec) {
+  if (!explorerEntry || !explorerEntry.links || !explorerEntry.links.length) return null;
+
+  // If there is still an open child tab, skip -- let the timer close it
+  if (explorerEntry.childTabId) {
+    try {
+      await chrome.tabs.get(explorerEntry.childTabId);
+      // Child still alive, don't open another one yet
+      return explorerEntry;
+    } catch (e) {
+      // Tab is gone (manually closed or timer already fired), clean up
+      if (cycleState.tabIds) {
+        cycleState.tabIds = cycleState.tabIds.filter(function(id) { return id !== explorerEntry.childTabId; });
+      }
+      explorerEntry.childTabId = null;
+    }
+  }
+
+  // Global tab cap check
+  try {
+    var allTabs = await chrome.tabs.query({ currentWindow: true });
+    if (allTabs.length >= MAX_TOTAL_TABS) {
+      console.log('[TabShift] Tab cap reached (' + allTabs.length + '/' + MAX_TOTAL_TABS + '), skipping child tab');
+      return explorerEntry;
+    }
+  } catch (e) {}
+
+  // Get next link
+  var idx = explorerEntry.nextIndex || 0;
+  if (idx >= explorerEntry.links.length) {
+    idx = 0;
+    explorerEntry.exhausted = true;
+    console.log('[TabShift] All links visited, looping back to first link');
+  }
+
+  var link = explorerEntry.links[idx];
+  explorerEntry.nextIndex = idx + 1;
+  console.log('[TabShift] Link Explorer: opening link', (idx + 1), 'of', explorerEntry.links.length, ':', link.text);
+
+  // Open the link in a new tab (next to parent)
+  try {
+    var parentTab = await chrome.tabs.get(parentTabId).catch(function() { return null; });
+    var newTab = await chrome.tabs.create({
+      url: link.href,
+      active: false,
+      index: parentTab ? parentTab.index + 1 : undefined
+    });
+    explorerEntry.childTabId = newTab.id;
+
+    // Add child tab to the workspace tab group if parent is in one
+    if (parentTab && parentTab.groupId && parentTab.groupId !== -1) {
+      try {
+        await chrome.tabs.group({ tabIds: [newTab.id], groupId: parentTab.groupId });
+      } catch (e) {
+        console.warn('[TabShift] Could not add child to group:', e.message);
+      }
+    }
+
+    // Insert child tab right after parent in the cycle order
+    var parentPos = cycleState.tabIds.indexOf(parentTabId);
+    if (parentPos !== -1) {
+      cycleState.tabIds.splice(parentPos + 1, 0, newTab.id);
+    } else {
+      cycleState.tabIds.push(newTab.id);
+    }
+
+    // Schedule auto-close alarm for this child tab
+    var closeSec = readTimeSec || 300;
+    chrome.alarms.create(CHILD_CLOSE_ALARM + newTab.id, { delayInMinutes: closeSec / 60 });
+    console.log('[TabShift] Link Explorer opened:', link.text, '-> tab', newTab.id, '(closes in', closeSec + 's)');
+    return explorerEntry;
+  } catch (e) {
+    console.warn('[TabShift] Failed to open explorer link:', e.message);
+    return explorerEntry;
+  }
 }
 
 async function cycleNextTab() {
@@ -306,13 +496,83 @@ async function cycleNextTab() {
   const nextIndex    = (currentIndex + 1) % tabIds.length;
   const nextTabId    = tabIds[nextIndex];
   var savedPositions = scrollPositions || {};
+
+  // Initialize linkExplorer state if not present
+  if (!cycleState.linkExplorer) cycleState.linkExplorer = {};
+  // Track which tabs are the original workspace tabs (not child tabs)
+  if (!cycleState.originalTabIds) cycleState.originalTabIds = tabIds.slice();
+
   if (scrollSpeed > 0) {
     const res = await sendScrollMsg(currentTabId, { type:'STOP_SCROLL' });
     if (res && res.scrollY !== undefined) savedPositions[currentTabId] = res.scrollY;
   }
+
+  // --- Link Explorer ---
+  // Only runs if the workspace has linkExplorer enabled.
+  const { workspaces: wsListForExplorer } = await chrome.storage.sync.get('workspaces');
+  const wsForExplorer = wsListForExplorer && wsListForExplorer.find(w => w.id === workspaceId);
+  var linkExplorerEnabled = wsForExplorer && wsForExplorer.linkExplorer && wsForExplorer.linkExplorer.enabled;
+  var linkReadTimeSec = (wsForExplorer && wsForExplorer.linkExplorer && wsForExplorer.linkExplorer.readTimeSec) || 300;
+
+  if (linkExplorerEnabled) {
+    var isParentTab = cycleState.originalTabIds.indexOf(currentTabId) !== -1;
+    var isChildTab = !isParentTab;
+
+    // When LEAVING a CHILD tab: close it immediately (it had its full cycle interval)
+    if (isChildTab) {
+      // Clear any pending close alarm for this child
+      try { await chrome.alarms.clear(CHILD_CLOSE_ALARM + currentTabId); } catch (e) {}
+      try { await chrome.tabs.remove(currentTabId); } catch (e) {}
+      console.log('[TabShift] Child tab closed after cycle interval:', currentTabId);
+      cycleState.tabIds = cycleState.tabIds.filter(function(id) { return id !== currentTabId; });
+      if (cycleState.scrollPositions) delete cycleState.scrollPositions[currentTabId];
+      // Clear childTabId from parent's explorer entry
+      for (var pid in cycleState.linkExplorer) {
+        if (cycleState.linkExplorer[pid] && cycleState.linkExplorer[pid].childTabId === currentTabId) {
+          cycleState.linkExplorer[pid].childTabId = null;
+        }
+      }
+      // After removing current tab, currentIndex now points to the next tab already
+      // so we don't need to advance -- just recalculate
+    }
+
+    // When LEAVING a PARENT tab: open the next child link
+    if (isParentTab) {
+      var explorer = cycleState.linkExplorer[currentTabId];
+      if (!explorer) {
+        var links = await getLinksFromTab(currentTabId);
+        if (links.length > 0) {
+          explorer = { links: links, nextIndex: 0, childTabId: null, exhausted: false };
+          cycleState.linkExplorer[currentTabId] = explorer;
+          console.log('[TabShift] Link Explorer: found', links.length, 'links on tab', currentTabId);
+        }
+      }
+      if (explorer && explorer.links && explorer.links.length > 0) {
+        explorer = await openNextExplorerLink(currentTabId, explorer, cycleState, linkReadTimeSec);
+        if (explorer) cycleState.linkExplorer[currentTabId] = explorer;
+      }
+    }
+  }
+
+  // Recalculate next index since tabIds may have changed:
+  // - Child tab removed at currentIndex -> next tab shifted down to currentIndex
+  // - New child tab inserted after parent -> next tab is at currentIndex + 1
+  if (!cycleState.tabIds.length) { await stopCycling(); return; }
+  var childWasRemoved = linkExplorerEnabled
+    && cycleState.originalTabIds
+    && cycleState.originalTabIds.indexOf(currentTabId) === -1;
+  var newNextIndex;
+  if (childWasRemoved) {
+    // Child was removed from array, next tab shifted down to currentIndex
+    newNextIndex = currentIndex % cycleState.tabIds.length;
+  } else {
+    newNextIndex = (currentIndex + 1) % cycleState.tabIds.length;
+  }
+  var newNextTabId = cycleState.tabIds[newNextIndex];
+
   try {
-    await chrome.tabs.update(nextTabId, { active:true });
-    cycleState.currentIndex    = nextIndex;
+    await chrome.tabs.update(newNextTabId, { active:true });
+    cycleState.currentIndex    = newNextIndex;
     cycleState.scrollPositions = savedPositions;
     await chrome.storage.local.set({ cycleState: cycleState });
   } catch(e) {
@@ -325,12 +585,16 @@ async function cycleNextTab() {
     const freshIds = allTabs.filter(t => groups.some(g => g.id === t.groupId)).map(t => t.id);
     if (freshIds.length <= 1) { await stopCycling(); return; }
     cycleState.tabIds = freshIds; cycleState.currentIndex = 0;
+    // Preserve originalTabIds -- only keep ones that still exist
+    cycleState.originalTabIds = (cycleState.originalTabIds || []).filter(function(id) {
+      return freshIds.indexOf(id) !== -1;
+    });
     await chrome.storage.local.set({ cycleState: cycleState });
     try { await chrome.tabs.update(freshIds[0], { active:true }); } catch(_) {}
   }
   if (scrollSpeed > 0) {
-    const resumeY = savedPositions[nextTabId] || 0;
-    await sendScrollMsg(nextTabId, { type:'START_SCROLL', scrollY:resumeY, speed:scrollSpeed });
+    const resumeY = savedPositions[newNextTabId] || 0;
+    await sendScrollMsg(newNextTabId, { type:'START_SCROLL', scrollY:resumeY, speed:scrollSpeed });
   }
   chrome.alarms.create(CYCLE_ALARM, { delayInMinutes: intervalSeconds / 60 });
 }

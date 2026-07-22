@@ -161,9 +161,105 @@
       else stopScroll();
     } else if (msg.type === 'PING') {
       // no-op, just to check if content script is alive
+    } else if (msg.type === 'GET_LINKS') {
+      // Link Explorer: extract main-content links from the page.
+      // Skips nav, header, footer, sidebar, and common UI chrome.
+      var links = extractMainContentLinks();
+      chrome.runtime.sendMessage({ type: 'LINKS_RESULT', links: links });
     }
   };
   chrome.runtime.onMessage.addListener(msgListener);
+
+  // ------------------------------------------------------------------
+  // Link Explorer: extract links from the main content area only.
+  // Filters out nav, header, footer, sidebar, and common UI elements.
+  // ------------------------------------------------------------------
+  function extractMainContentLinks() {
+    var SKIP_SELECTORS = [
+      'nav', 'header', 'footer', '[role="navigation"]', '[role="banner"]',
+      '[role="contentinfo"]', '[aria-label="Footer"]', '[aria-label="Header"]',
+      '.navbar', '.nav-bar', '.site-header', '.site-footer', '.sidebar',
+      '.side-bar', '.menu', '.breadcrumb', '.pagination', '.pager',
+      '.cookie-banner', '.announcement-banner', '.flash', '.flash-messages',
+      // GitHub-specific UI chrome
+      '.AppHeader', '.UnderlineNav', '.pagehead', '.repohead',
+      '.footer', '.signup-prompt', '.feed-item-heading',
+      '[data-testid="header"]', '[data-testid="footer"]'
+    ];
+    var SKIP_COMBINED = SKIP_SELECTORS.join(', ');
+
+    // Common non-content link patterns to exclude
+    var SKIP_HREF_PATTERNS = [
+      /^javascript:/i, /^mailto:/i, /^tel:/i,
+      /\/(login|signin|signup|register|logout|signout)\b/i,
+      /\/(settings|preferences|account|profile)\b/i,
+      /\/(pricing|plans|enterprise|features|about|contact|help|support|docs)\b/i,
+      /\/(terms|privacy|security|cookie|legal)\b/i,
+      /\/(notifications|stars|followers|following)\b/i
+    ];
+
+    var allAnchors = document.querySelectorAll('a[href]');
+    var seen = {};
+    var results = [];
+
+    // Current page URL for self-link filtering
+    var currentUrl = window.location.href;
+    var currentUrlNoHash = window.location.origin + window.location.pathname + window.location.search;
+
+    for (var i = 0; i < allAnchors.length; i++) {
+      var a = allAnchors[i];
+      var href = a.href;
+      if (!href || !href.startsWith('http')) continue;
+
+      // Skip links pointing to the same page (exact match or same URL without hash)
+      if (href === currentUrl) continue;
+      try {
+        var linkUrl = new URL(href);
+        var linkNoHash = linkUrl.origin + linkUrl.pathname + linkUrl.search;
+        if (linkNoHash === currentUrlNoHash && linkUrl.hash === window.location.hash) continue;
+      } catch (e) {}
+
+      // Skip same-origin hash-only navigation (e.g. Gmail #inbox -> #inbox/msgId)
+      // but ALLOW if the hash portion is substantially different (different path depth)
+      var rawHref = a.getAttribute('href') || '';
+      if (rawHref.charAt(0) === '#') {
+        // Pure hash link -- skip if it's just a section anchor or same-level nav
+        // Allow only if it looks like a content item (contains / after #)
+        if (rawHref.indexOf('/') === -1) continue;
+      }
+
+      // Skip if inside a nav/header/footer/sidebar element
+      if (a.closest(SKIP_COMBINED)) continue;
+
+      // Skip if href matches a non-content pattern
+      var skipHref = false;
+      for (var p = 0; p < SKIP_HREF_PATTERNS.length; p++) {
+        if (SKIP_HREF_PATTERNS[p].test(href)) { skipHref = true; break; }
+      }
+      if (skipHref) continue;
+
+      // Skip invisible links (zero size or display:none)
+      var rect = a.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) continue;
+      if (window.getComputedStyle(a).display === 'none') continue;
+      if (window.getComputedStyle(a).visibility === 'hidden') continue;
+
+      // Skip links that are just icons or have no meaningful text
+      var text = (a.textContent || '').trim();
+      var ariaLabel = a.getAttribute('aria-label') || '';
+      if (text.length < 2 && ariaLabel.length < 2) continue;
+
+      // Deduplicate by href
+      if (seen[href]) continue;
+      seen[href] = true;
+
+      results.push({
+        href: href,
+        text: (text || ariaLabel).substring(0, 100)
+      });
+    }
+    return results;
+  }
 
   // ------------------------------------------------------------------
   // Cleanup: destroy this instance if re-injected

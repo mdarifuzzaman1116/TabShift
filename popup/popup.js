@@ -184,6 +184,20 @@ function bindEditorEvents() {
     if (urls.length) { appendUrls(urls); setStatus('Added ' + urls.length + ' tab(s).'); }
     else setStatus('No valid tabs.');
   });
+  const linkExplorerCb = document.getElementById('ws-link-explorer');
+  if (linkExplorerCb) linkExplorerCb.addEventListener('change', toggleLinkExplorerDetail);
+  const linkReadUnit = document.getElementById('ws-link-read-unit');
+  if (linkReadUnit) linkReadUnit.addEventListener('change', function() {
+    var input = document.getElementById('ws-link-read-time');
+    var oldVal = parseFloat(input.value) || 0;
+    // Convert displayed value: switched TO min means old value was in sec
+    if (this.value === 'min') {
+      input.value = Math.max(1, Math.round(oldVal / 60));
+    } else {
+      input.value = Math.min(900, Math.round(oldVal * 60));
+    }
+    updateReadTimeConstraints();
+  });
   document.querySelectorAll('.day-btn').forEach(btn => {
     btn.addEventListener('click', () => btn.classList.toggle('selected'));
   });
@@ -196,6 +210,29 @@ function appendUrls(newUrls) {
   const toAdd = newUrls.filter(u => !existing.includes(u));
   if (!toAdd.length) { setStatus('Already added.'); return; }
   ta.value = existing.concat(toAdd).join('\n');
+}
+
+function getLinkReadTimeSec() {
+  var val = parseFloat(document.getElementById('ws-link-read-time').value) || 5;
+  var unit = document.getElementById('ws-link-read-unit').value;
+  var sec = unit === 'min' ? Math.round(val * 60) : Math.round(val);
+  return Math.min(Math.max(sec, 30), 900);
+}
+
+function updateReadTimeConstraints() {
+  var input = document.getElementById('ws-link-read-time');
+  var unit = document.getElementById('ws-link-read-unit').value;
+  if (unit === 'min') {
+    input.min = 1; input.max = 15; input.step = 1;
+  } else {
+    input.min = 30; input.max = 900; input.step = 10;
+  }
+}
+
+function toggleLinkExplorerDetail() {
+  const cb = document.getElementById('ws-link-explorer');
+  const detail = document.querySelector('.link-explorer-detail');
+  if (detail) detail.style.display = cb && cb.checked ? 'flex' : 'none';
 }
 
 function openEditor(wsId) {
@@ -213,6 +250,17 @@ function openEditor(wsId) {
     document.getElementById('ws-urls').value = (ws.urls || []).join('\n');
     document.getElementById('ws-cycle-interval').value = (ws.autoCycle && ws.autoCycle.intervalSeconds) ? ws.autoCycle.intervalSeconds : 45;
     document.getElementById('ws-scroll-speed').value = (ws.autoScroll && ws.autoScroll.speed != null) ? ws.autoScroll.speed : 0;
+    document.getElementById('ws-link-explorer').checked = !!(ws.linkExplorer && ws.linkExplorer.enabled);
+    var storedSec = (ws.linkExplorer && ws.linkExplorer.readTimeSec) ? ws.linkExplorer.readTimeSec : 300;
+    if (storedSec >= 60 && storedSec % 60 === 0) {
+      document.getElementById('ws-link-read-time').value = storedSec / 60;
+      document.getElementById('ws-link-read-unit').value = 'min';
+    } else {
+      document.getElementById('ws-link-read-time').value = storedSec;
+      document.getElementById('ws-link-read-unit').value = 'sec';
+    }
+    updateReadTimeConstraints();
+    toggleLinkExplorerDetail();
     const h = String((ws.schedule && ws.schedule.hour != null) ? ws.schedule.hour : 9).padStart(2, '0');
     const m = String((ws.schedule && ws.schedule.minute != null) ? ws.schedule.minute : 0).padStart(2, '0');
     document.getElementById('ws-time').value = h + ':' + m;
@@ -229,6 +277,11 @@ function openEditor(wsId) {
     document.getElementById('ws-time').value = '09:00';
     document.getElementById('ws-cycle-interval').value = 45;
     document.getElementById('ws-scroll-speed').value = 0;
+    document.getElementById('ws-link-explorer').checked = false;
+    document.getElementById('ws-link-read-time').value = 5;
+    document.getElementById('ws-link-read-unit').value = 'min';
+    updateReadTimeConstraints();
+    toggleLinkExplorerDetail();
     document.querySelectorAll('.day-btn').forEach(btn => {
       btn.classList.toggle('selected', Number(btn.dataset.day) >= 1 && Number(btn.dataset.day) <= 5);
     });
@@ -256,7 +309,11 @@ async function saveWorkspace() {
     urls: document.getElementById('ws-urls').value.trim().split('\n').map(u => u.trim()).filter(u => u.startsWith('http')),
     schedule: { hour: hour, minute: minute, days: days },
     autoCycle: { intervalSeconds: Math.max(parseInt(document.getElementById('ws-cycle-interval').value) || 45, 10) },
-    autoScroll: { speed: parseFloat(document.getElementById('ws-scroll-speed').value) || 0 }
+    autoScroll: { speed: parseFloat(document.getElementById('ws-scroll-speed').value) || 0 },
+    linkExplorer: {
+      enabled: document.getElementById('ws-link-explorer').checked,
+      readTimeSec: getLinkReadTimeSec()
+    }
   };
   if (editingWorkspaceId) {
     const idx = state.workspaces.findIndex(w => w.id === editingWorkspaceId);

@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "TabShift",
-  "version": "2.3.0",
-  "description": "Named tab workspaces with auto-cycling, auto-scroll, and scheduling. Switch between Work, Research, and Personal tabs in one click.",
+  "version": "2.6.1",
+  "description": "Named tab workspaces with auto-cycling, auto-scroll, link exploration, and scheduling. Switch between Work, Research, and Personal tabs in one click.",
   "permissions": [
     "tabs",
     "tabGroups",

@@ -170,6 +170,12 @@ select option { background: #1a2035; color: #dce4f0; }
 .input-unit-row { display: flex; align-items: center; gap: 5px; }
 .input-unit-row input[type=number] { width: 58px; margin-top: 0; padding: 4px 6px; text-align: center; }
 .unit-label { font-size: 10px; color: #7d90b0; white-space: nowrap; }
+.unit-select {
+  width: auto; min-width: 50px; margin-top: 0; padding: 3px 4px;
+  font-size: 11px; background: #1a2035; border: 1px solid #2e3c5c;
+  border-radius: 4px; color: #a5b8d8; cursor: pointer;
+}
+.unit-select:focus { border-color: #4f6ef7; }
 
 /* ── Day buttons ──────────────────────────────────────────────────────────── */
 .days-row { display: flex; gap: 4px; margin-bottom: 11px; flex-wrap: wrap; }
